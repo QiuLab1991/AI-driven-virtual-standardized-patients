@@ -1,0 +1,151 @@
+# Statistical analyses for the systematic review and meta-analysis of AI-driven virtual standardized patients in medical education
+# Run from the repository root with Rscript analysis.R.
+read_input <- function(f) read.csv(f, stringsAsFactors=FALSE, encoding="UTF-8")
+all_rows <- read_input("S10_74.csv")
+stopifnot(nrow(all_rows)==74, !anyDuplicated(all_rows$effect_id), all(all_rows$vi>0))
+d <- subset(all_rows, revised==1)
+stopifnot(nrow(d)==62, length(unique(d$sid))==14,
+          identical(d$effect_id,read_input("S10_62.csv")$effect_id))
+domains <- c("Objective clinical performance","Communication skill","Clinical reasoning","Knowledge")
+# Working sampling covariance on the Hedges g scale. Off-study blocks are zero.
+sampling <- function(data, rho){
+  V <- rho * sqrt(outer(data$vi,data$vi)) * outer(data$sid,data$sid,"==")
+  diag(V) <- data$vi
+  V
+}
+fit <- function(data, rho, model, archive=FALSE){
+  data <- data[order(data$sid,data$S10_row),]
+  grp <- switch(model, comparison=data$comparison, domain=data$domain,
+                overall=rep("Overall",nrow(data)))
+  if(archive && model=="comparison") grp[data$sid==11] <- "Replacement"
+  if(archive && model=="comparison")
+    grp[grp %in% c("Augmentation","Component")] <- "Augmentation/Component"
+  cats <- switch(model, comparison=c("Enhancement","Replacement","Augmentation/Component"),
+                 domain=domains, overall="Overall")
+  cats <- cats[cats %in% grp]
+  X <- 1*outer(grp,cats,"==")
+  y <- data$g
+  n <- length(y)
+  stopifnot(all(rowSums(X)==1))
+  V <- sampling(data,rho)
+  J <- 1*outer(data$sid,data$sid,"==")
+  # REML random intercepts for study and effect. Whiten by the fitted covariance.
+  obj <- function(theta, get_fit=FALSE){
+    M <- V + exp(theta[1])*J + diag(exp(theta[2]),n)
+    L <- t(chol(M))
+    x <- forwardsolve(L,X)
+    z <- forwardsolve(L,y)
+    A <- chol(crossprod(x))
+    B <- chol2inv(A)
+    beta <- B %*% crossprod(x,z)
+    e <- z-x%*%beta
+    if(get_fit) return(list(x=x,B=B,e=e,beta=beta))
+    sum(log(diag(L))) + sum(log(diag(A))) + sum(e^2)/2
+  }
+  opt <- optim(log(c(.1,.05)),obj,method="Nelder-Mead",
+               control=list(maxit=3000,reltol=1e-14))
+  stopifnot(opt$convergence==0)
+  out <- obj(opt$par,TRUE)
+  H0 <- diag(n)-out$x%*%out$B%*%t(out$x)
+  idx <- split(seq_len(n),data$sid)
+  # CR2 adjustment in whitened coordinates. Full residual projection for df.
+  W <- lapply(idx,function(i){
+    E <- eigen(H0[i,i,drop=FALSE],symmetric=TRUE)
+    C <- E$vectors %*% ((1/sqrt(pmax(E$values,1e-8)))*t(E$vectors))
+    C %*% out$x[i,,drop=FALSE] %*% out$B
+  })
+  do.call(rbind,lapply(seq_along(cats),function(j){
+    U <- matrix(0,n,length(idx))
+    for(b in seq_along(idx)) U[idx[[b]],b] <- W[[b]][,j]
+    se <- sqrt(sum(crossprod(U,out$e)^2))
+    G <- crossprod(H0%*%U)
+    df <- sum(diag(G))^2/sum(G^2)
+    est <- out$beta[j,1]
+    ci <- est+c(-1,1)*qt(.975,df)*se
+    sel <- grp==cats[j]
+    data.frame(model,rho,group=cats[j],k=length(unique(data$sid[sel])),m=sum(sel),
+               est,se,df,lo=ci[1],hi=ci[2],p=2*pt(-abs(est/se),df),
+               tau2=exp(opt$par[1]),omega2=exp(opt$par[2]))
+  }))
+}
+run_models <- function(archive=FALSE){
+  do.call(rbind,lapply(c("comparison","domain","overall"),function(model){
+    a <- if(!archive) d else if(model=="comparison") all_rows else
+         subset(all_rows, !(comparison %in% c("Augmentation","Component")))
+    do.call(rbind,lapply(c(.20,.40,.60,.80),function(r) fit(a,r,model,archive)))
+  }))
+}
+ans <- run_models()
+write.csv(ans,"R_multilevel.csv",row.names=FALSE)
+print(subset(ans,rho==.6))
+
+# Independent effects: each scenario contains at most one effect per study.
+sets <- read_input("analysis_sets.csv")
+meta <- function(a){
+  stopifnot(!anyDuplicated(a$sid),all(a$vi>0))
+  k <- nrow(a)
+  Q <- function(t2){
+    w <- 1/(a$vi+t2)
+    sum(w*(a$g-weighted.mean(a$g,w))^2)
+  }
+  nll <- function(t2) sum(log(a$vi+t2))+log(sum(1/(a$vi+t2)))+Q(t2)
+  opt <- optimize(nll,c(0,max(10,10*var(a$g)+1)),tol=1e-12)
+  t2 <- if(nll(0)<=opt$objective+2e-10) 0 else opt$minimum
+  qp <- function(p){
+    q <- qchisq(p,k-1)
+    if(Q(0)<=q) return(0)
+    uniroot(function(v) Q(v)-q,c(0,1e5),tol=1e-10)$root
+  }
+  w <- 1/(a$vi+t2)
+  g <- weighted.mean(a$g,w)
+  se <- sqrt(max(1,Q(t2)/(k-1))/sum(w))
+  ci <- g+c(-1,1)*qt(.975,k-1)*se
+  pi <- if(k>2) g+c(-1,1)*qt(.975,k-2)*sqrt(se^2+t2) else c(NA,NA)
+  data.frame(analysis=a$analysis[1],k,g,se,lo=ci[1],hi=ci[2],p=2*pt(-abs(g/se),k-1),
+             pi_lo=pi[1],pi_hi=pi[2],tau2=t2,tau2_lo=qp(.975),tau2_hi=qp(.025),
+             I2=100*max(0,1-(k-1)/Q(0)))
+}
+pooled <- do.call(rbind,lapply(split(sets,sets$analysis),meta))
+write.csv(pooled,"R_independent.csv",row.names=FALSE)
+testsets <- c("Randomized replacement","Replacement with objective performance only",
+              "Replacement with quasi-randomized trial")
+tests <- do.call(rbind,lapply(testsets,function(nm){
+  a <- pooled[pooled$analysis==nm,]
+  stopifnot(nrow(a)==1)
+  delta <- c(.1,.2,.3)
+  lower <- pt(-(a$g+delta)/a$se,a$k-1)
+  upper <- pt((a$g-delta)/a$se,a$k-1)
+  data.frame(analysis=nm,delta,lower,upper,TOST=pmax(lower,upper),
+             equivalent=pmax(lower,upper)<.05,NI_posthoc=lower<.025)
+}))
+write.csv(tests,"R_tests.csv",row.names=FALSE)
+# Normal-normal model, flat prior on mu, numerical integration over tau.
+bayes <- function(a,prior,scale){
+  tau <- seq(0,10,by=.0005)
+  v <- outer(tau^2,a$vi,"+")
+  w <- 1/v
+  mu <- drop(w%*%a$g)/rowSums(w)
+  sd <- 1/sqrt(rowSums(w))
+  lp <- -.5*(rowSums(log(v))+log(rowSums(w))+rowSums(w*(outer(mu,a$g,"-"))^2))
+  lp <- lp + (if(prior=="half-normal") -.5*(tau/scale)^2 else -log1p((tau/scale)^2))
+  prob <- exp(lp-max(lp))
+  prob[c(1,length(prob))] <- prob[c(1,length(prob))]/2
+  prob <- prob/sum(prob)
+  Fmu <- function(z) sum(prob*pnorm(z,mu,sd))
+  q <- function(p) uniroot(function(z) Fmu(z)-p,c(-12,12),tol=1e-10)$root
+  data.frame(analysis=a$analysis[1],prior,scale,mu_mean=sum(prob*mu),mu_lo=q(.025),
+             mu_hi=q(.975),tau_mean=sum(prob*tau),Pr_positive=1-Fmu(0),Pr_negligible=Fmu(.2)-Fmu(-.2))
+}
+post <- do.call(rbind,lapply(c("Primary randomized enhancement","Randomized replacement"),function(nm){
+  a <- sets[sets$analysis==nm,]
+  rbind(bayes(a,"half-normal",.5),bayes(a,"half-normal",1),bayes(a,"half-cauchy",.5))
+}))
+write.csv(post,"R_bayesian.csv",row.names=FALSE)
+# Study-specific contrasts
+individual <- subset(all_rows,effect_id %in% c("E053","E006","E005"))
+individual <- individual[match(c("E053","E006","E005"),individual$effect_id),]
+individual$se <- sqrt(individual$vi)
+individual$lo <- individual$g-qnorm(.975)*individual$se
+individual$hi <- individual$g+qnorm(.975)*individual$se
+individual$p <- 2*pnorm(-abs(individual$g/individual$se))
+write.csv(individual,"R_study_specific.csv",row.names=FALSE)
